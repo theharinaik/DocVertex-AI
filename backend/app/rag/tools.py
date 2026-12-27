@@ -5,7 +5,7 @@ from collections import Counter
 from time import perf_counter
 
 from app.rag.gemini import ProviderUnavailable
-from app.rag.outbound_screen import clean_outbound_text, screen_gemini_context
+from app.rag.outbound_screen import screen_document_evidence
 from app.rag.retrieval import IDENTIFIER, budgeted, intent, table_cells, words
 from app.rag.summary_sources import INLINE_SOURCE, offset_source
 from app.schemas.workspace import Answer, Citation
@@ -71,6 +71,7 @@ def action_plan(engine, request, documents, tool, progress=None, cancelled=None)
             return study_questions(summary_scope(request, records), request)
         return concepts(records, request, tool)
 
+    page_examples = None
     if tool == "comparison":
         contexts, partial = comparison_context(engine, request, documents, summary_scope(request, records))
         batches = [contexts]
@@ -82,10 +83,7 @@ def action_plan(engine, request, documents, tool, progress=None, cancelled=None)
 
             # Check the entire requested scope before sampling. A shorter
             # request cannot make restricted evidence eligible for Gemini.
-            for _, chunk in records:
-                if cancelled and cancelled():
-                    break
-                screen_gemini_context(clean_outbound_text(chunk.text))
+            page_examples = screen_document_evidence(records, cancelled=cancelled)
             selected, _ = record_sample(engine.settings, records)
             batches = [selected]
             partial = True
@@ -119,7 +117,8 @@ def action_plan(engine, request, documents, tool, progress=None, cancelled=None)
         try:
             answer = engine.generate_verified(payload, batch, allow_retry=len(batches) == 1,
                                               deadline=started + engine.settings.agent_timeout_seconds,
-                                              cancelled=cancelled, inline_citations=True)
+                                              cancelled=cancelled, inline_citations=True,
+                                              page_examples=page_examples)
         except ProviderUnavailable as error:
             error.completed_model_calls = calls + getattr(error, "completed_model_calls", 0)
             raise

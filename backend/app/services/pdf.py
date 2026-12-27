@@ -1,3 +1,4 @@
+import re
 from threading import Lock
 
 import pymupdf
@@ -55,13 +56,79 @@ def exact_evidence_rects(page, excerpt: str):
             if len(matches) > 1:
                 return []
     if not matches:
-        return []
+        return character_evidence_rects(page, " ".join(tokens))
     lines = {}
     for word in matches[0]:
         rect = pymupdf.Rect(word[:4])
         line = tuple(word[5:7])
         lines[line] = lines[line] | rect if line in lines else rect
     return list(lines.values())
+
+
+def character_evidence_rects(page, excerpt):
+    """Match exact glyphs when a word boundary in the extraction hides the span."""
+    text = []
+    positions = []
+    lines = []
+
+    def space():
+        if text and text[-1] != " ":
+            text.append(" ")
+            positions.append(None)
+
+    for block_number, block in enumerate(page.get_text("rawdict")["blocks"]):
+        for line in block.get("lines", ()):
+            line_number = len(lines)
+            lines.append((block_number, pymupdf.Rect(line["bbox"])))
+            for span in line["spans"]:
+                for glyph in span["chars"]:
+                    for char in glyph["c"]:
+                        if char.isspace():
+                            space()
+                        else:
+                            text.append(char)
+                            positions.append((line_number, glyph["bbox"]))
+            space()
+
+    source = "".join(text)
+    start = source.find(excerpt)
+    match = []
+    while start >= 0:
+        end = start + len(excerpt)
+        # A line can contain “used.The” or “3)BOOTP”. The punctuation is an
+        # actual boundary; a substring inside another word is not.
+        preceding_word = re.search(r"\w", source[max(0, start - 1):start])
+        following_word = re.match(r"\w", source[end:end + 1])
+        # Some PDFs also omit the space after a sentence. Recognize an
+        # attached sentence opener without treating numeric suffixes as breaks.
+        sentence_boundary = excerpt.endswith((".", "!", "?")) and re.match(
+            r"(?:The|This|These|Those|It|They|A|An|When|If|Host|Network|Only|So) ", source[end:end + 12]
+        )
+        if not preceding_word and (not following_word or sentence_boundary):
+            rects = {}
+            for position in positions[start:end]:
+                if position is None:
+                    continue
+                line_number, bbox = position
+                rect = pymupdf.Rect(bbox)
+                rects[line_number] = rects[line_number] | rect if line_number in rects else rect
+            selected_lines = [lines[number] for number in rects]
+            connected = all(
+                older_block == newer_block or (
+                    0 < newer.y0 - older.y0
+                    and newer.y0 - older.y1 <= max(older.height, newer.height) + 2
+                    and abs(newer.x0 - older.x0) <= 34
+                    and newer.x0 < older.x1
+                )
+                for (older_block, older), (newer_block, newer)
+                in zip(selected_lines, selected_lines[1:])
+            )
+            if connected:
+                if match:
+                    return []
+                match = list(rects.values())
+        start = source.find(excerpt, start + 1)
+    return match
 
 
 def render_page(content: bytes, page_number: int, *, excerpt: str | None = None) -> bytes:

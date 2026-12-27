@@ -11,7 +11,9 @@ from app.rag.extractive_summary import explain_locally, summarize_locally, summa
 from app.rag.summary_sources import INLINE_SOURCE, source_marker
 from app.rag.verification import assess, numeric_claims
 from app.rag.gemini import GeminiBudgetExceeded, GeminiGenerator, ProviderUnavailable
-from app.rag.outbound_screen import GeminiContentBlocked, clean_outbound_text, screen_gemini_context
+from app.rag.outbound_screen import (
+    GeminiContentBlocked, clean_outbound_text, screen_gemini_context, verified_page_examples,
+)
 from app.services.pdf_text import original_pdf_quote
 from app.services.workspace_errors import DocumentLimit, DuplicateDocument, IndexUnavailable
 from app.schemas.workspace import Answer, AskRequest, Citation, DocumentInfo
@@ -172,7 +174,8 @@ class RagEngine:
                       retrieval_ms=retrieval_ms, generation_ms=0, retrieved_chunks=len(hits),
                       tool="catalog", support="partial" if partial else "supported")
 
-    def generate_verified(self, payload, hits, *, allow_retry=True, deadline, cancelled=None, inline_citations=False):
+    def generate_verified(self, payload, hits, *, allow_retry=True, deadline, cancelled=None,
+                          inline_citations=False, page_examples=None):
         generation = verification = 0.0
         calls = 0
         answer, citations, support = INSUFFICIENT, [], "insufficient"
@@ -191,6 +194,10 @@ class RagEngine:
                 excerpt["document"] = labels[doc.id]
             excerpts.append(excerpt)
         context = {**payload, "excerpts": excerpts}
+        pdf_examples = ()
+        if self.settings.hosted:
+            known = page_examples if page_examples is not None else verified_page_examples(hits)
+            pdf_examples = tuple(known.get((doc.id, chunk.page), ()) for doc, chunk in hits)
         if payload.get("response_mode") == "summary":
             page_sources = {}
             for index, (doc, chunk) in enumerate(hits, 1):
@@ -203,7 +210,7 @@ class RagEngine:
                 break
             start = perf_counter()
             if self.settings.hosted:
-                screen_gemini_context(context)
+                screen_gemini_context(context, pdf_examples=pdf_examples)
             if isinstance(self.generator, GeminiGenerator):
                 generated = self.generator.generate(context, timeout_ms=max(1, int(remaining * 1000)))
             else:

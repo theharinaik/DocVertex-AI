@@ -7,7 +7,9 @@ import pytest
 
 from app.core.config import Settings
 from app.rag.index import Chunk, split_structured_pages
-from app.rag.outbound_screen import GeminiContentBlocked, clean_outbound_text, screen_gemini_context
+from app.rag.outbound_screen import (
+    GeminiContentBlocked, clean_outbound_text, screen_document_evidence, screen_gemini_context,
+)
 from app.rag.tools import select_tool
 from app.schemas.workspace import AskRequest, DocumentInfo
 from app.services.layout import extract_structured_pages, header_columns
@@ -190,3 +192,111 @@ def test_standalone_passages_exclude_promised_details_and_unbound_references():
     assert [source.excerpt for source, _, _ in candidates] == [
         "The router selects a configured next hop."
     ]
+
+
+BINARY_EXAMPLE = "11001011.00000000.01110001.01111000"
+IPV4_EXAMPLE = (
+    f"Example of an IPv4 address is-\n\n{BINARY_EXAMPLE}(Binary Representation)OR\n\n"
+    "203.0.113.120(Decimal Representation)"
+)
+
+
+def test_only_selected_pdf_evidence_can_use_a_verified_binary_ipv4_example():
+    doc = fixture_document([Chunk(1, IPV4_EXAMPLE)])
+    rag = local_engine()
+    from app.rag.gemini import ProviderUnavailable
+
+    rag.generator.generate.side_effect = ProviderUnavailable("Synthetic provider failure")
+    output = rag.answer_for_documents(AskRequest(question="Summarize PDF", gemini_consent=True), [doc])
+    assert output.provider_status == "unavailable"
+    sent_context = rag.generator.generate.call_args.args[0]
+    assert sent_context["excerpts"][0]["text"] == IPV4_EXAMPLE
+
+    for payload in [
+        {"question": IPV4_EXAMPLE},
+        {"previous_questions": [IPV4_EXAMPLE]},
+        {"excerpts": [{"document": IPV4_EXAMPLE}]},
+    ]:
+        with pytest.raises(GeminiContentBlocked, match="blocked"):
+            screen_gemini_context(payload, pdf_examples=[set()])
+
+
+@pytest.mark.parametrize("excerpt", [
+    BINARY_EXAMPLE,
+    IPV4_EXAMPLE.replace("Example of an IPv4 address is-", "Customer identifier:"),
+    IPV4_EXAMPLE.replace("203.0.113.120", "203.0.113.121"),
+    IPV4_EXAMPLE.replace("203.0.113.120", "203.0.113.999"),
+    IPV4_EXAMPLE.replace("11001011", "11001012"),
+    IPV4_EXAMPLE.replace("11001011", "１1001011"),
+    IPV4_EXAMPLE + "\n\n555 123 4567",
+    "555 123 4567 " + IPV4_EXAMPLE,
+    IPV4_EXAMPLE + "\n\nAccount number: 12345678901",
+    IPV4_EXAMPLE + "\n\nContact: synthetic@example.test",
+    IPV4_EXAMPLE + "\n\nPassword: synthetic-secret",
+    "Confidential\n" + IPV4_EXAMPLE,
+    "Unrecognized glyph \uf001\n" + IPV4_EXAMPLE,
+    "203.0.113.120",
+])
+def test_ipv4_exception_cannot_hide_restricted_or_unverified_text(excerpt):
+    with pytest.raises(GeminiContentBlocked):
+        screen_gemini_context({"excerpts": [{"text": excerpt}]}, pdf_examples=[set()])
+
+
+def test_clipped_ipv4_example_requires_proof_on_the_same_document_and_page():
+    clipped = IPV4_EXAMPLE.split("\n\n203.")[0]
+    doc = fixture_document([Chunk(1, clipped), Chunk(1, IPV4_EXAMPLE)])
+    verified = screen_document_evidence([(doc.info, chunk) for chunk in doc.index.chunks])
+    assert verified[doc.info.id, 1] == {BINARY_EXAMPLE}
+    screen_gemini_context({"excerpts": [{"text": clipped}]}, pdf_examples=[verified[doc.info.id, 1]])
+
+    other = fixture_document([Chunk(1, IPV4_EXAMPLE)])
+    for wrong_scope in [(doc.info, Chunk(2, IPV4_EXAMPLE)), (other.info, other.index.chunks[0])]:
+        with pytest.raises(GeminiContentBlocked):
+            screen_document_evidence([(doc.info, Chunk(1, clipped)), wrong_scope])
+
+
+def test_ipv4_example_keeps_whole_document_and_outbound_screening_in_agreement():
+    clipped = IPV4_EXAMPLE.split("\n\n203.")[0]
+    doc = fixture_document([
+        Chunk(1, clipped),
+        Chunk(1, IPV4_EXAMPLE),
+        *[Chunk(page, f"Router {page} stores a table for reachable networks.") for page in range(2, 9)],
+    ])
+    rag = local_engine(rag_context_chunks=5)
+    from app.rag.gemini import ProviderUnavailable
+
+    rag.generator.generate.side_effect = ProviderUnavailable("Synthetic provider failure")
+    request = AskRequest(question="Summarize PDF", gemini_consent=True)
+    assert rag.answer_for_documents(request, [doc]).provider_status == "unavailable"
+    rag.generator.generate.assert_called_once()
+
+
+def test_highlight_recovers_text_after_pdf_punctuation_on_subsequent_lines():
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 80), "Circuit options changed.The controller forwards")
+        page.insert_text((50, 94), "the message through the configured port.")
+        excerpt = "The controller forwards the message through the configured port."
+        rectangles = exact_evidence_rects(page, excerpt)
+        assert len(rectangles) == 2
+        assert rectangles[0].x0 > 120
+        assert not exact_evidence_rects(page, "controller forwards the message through its port.")
+
+
+def test_highlight_refuses_duplicate_and_inside_word_matches():
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 80), "One.Network operators forward messages.")
+        page.insert_text((50, 107), "Two.Network operators forward messages.")
+        assert not exact_evidence_rects(page, "Network operators forward messages.")
+        assert not exact_evidence_rects(page, "work operators forward messages.")
+
+
+def test_highlight_stops_at_attached_sentence_but_preserves_decimal_digits():
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 80), "The header uses version-")
+        page.insert_text((50, 94), "6 in this architecture.Only the receiver checks the value.")
+        assert len(exact_evidence_rects(page, "The header uses version- 6 in this architecture.")) == 2
+        page.insert_text((50, 130), "The measured gain is 12.50 per unit.")
+        assert not exact_evidence_rects(page, "The measured gain is 12.")
